@@ -10,6 +10,8 @@ TFT_eSPI tft = TFT_eSPI();
 Adafruit_MLX90614 mlx = Adafruit_MLX90614();
 RTC_DS3231 rtc;
 
+#define PCF8574_ADDR 0x20
+
 // --- PALETA DE COLORES ---
 #define C_FONDO 0xEF5D
 #define C_CAJA 0xFFFF
@@ -26,6 +28,7 @@ const int ALTO_CAJA = 98;
 
 // --- VARIABLES GLOBALES ---
 bool botonPresionado = false;
+uint8_t estadoPCF = 0xFF; // Iniciamos con todos en HIGH (LEDs apagados en lógica sinking)
 
 // --- PROTOTIPOS ---
 void dibujarCajaBase(int index, String titulo);
@@ -33,43 +36,56 @@ void actualizarValor(int index, float valor, String unidad);
 void actualizarTexto(int index, String texto);
 void calcularPosicion(int index, int &x, int &y);
 void dibujarBotonTest(bool presionado);
-void esperarConfiguracionInicial(); // <--- FUNCION DE BLOQUEO
+void esperarConfiguracionInicial();
+void escribirPCF(uint8_t valor);
 
 void setup()
 {
   delay(1000);
   Serial.begin(9600);
 
-  // 1. Iniciar Pantalla
   tft.init();
   tft.setRotation(2);
-  tft.fillScreen(C_FONDO); // Pantalla limpia
+  tft.fillScreen(C_FONDO);
 
-  // 2. Mensaje en Pantalla mientras espera consola
-  tft.setTextColor(C_BOTON_TXT, C_ALERTA); // Texto blanco sobre rojo
+  tft.setTextColor(C_BOTON_TXT, C_ALERTA);
   tft.drawCentreString("ESPERANDO PC...", 120, 150, 4);
   tft.drawCentreString("Revise Monitor Serie", 120, 180, 2);
 
-  // 3. Iniciar Hardware
   Wire.begin(4, 5);
-  mlx.begin();
 
-  if (!rtc.begin())
+  Serial.println("\n--- CHEQUEO DE HARDWARE I2C ---");
+  if (rtc.begin())
+    Serial.println("[ OK ] RTC DS3231: Encontrado.");
+  else
+    Serial.println("[FAIL] RTC DS3231: NO DETECTADO.");
+
+  Wire.beginTransmission(0x5A);
+  if (Wire.endTransmission() == 0)
   {
-    Serial.println("! ERROR: NO SE DETECTA EL RTC !");
+    mlx.begin();
+    Serial.println("[ OK ] Sensor MLX90614: Encontrado.");
   }
+  else
+    Serial.println("[FAIL] Sensor MLX90614: NO DETECTADO.");
 
-  // 4. BLOQUEO: AQUI EL CODIGO SE DETIENE HASTA QUE TU DIGAS
+  Wire.beginTransmission(PCF8574_ADDR);
+  if (Wire.endTransmission() == 0)
+  {
+    escribirPCF(0xFF); // Todos apagados al inicio
+    Serial.println("[ OK ] Expansor PCF8574: Encontrado.");
+  }
+  else
+    Serial.println("[FAIL] Expansor PCF8574: NO DETECTADO.");
+
+  Serial.println("--------------------------------\n");
+
   esperarConfiguracionInicial();
 
-  // 5. Si pasamos el bloqueo, dibujamos la interfaz normal
-  tft.fillScreen(C_FONDO); // Limpiamos el mensaje de espera
-
-  // Calibracion
+  tft.fillScreen(C_FONDO);
   uint16_t calData[5] = {326, 3325, 464, 3359, 2};
   tft.setTouch(calData);
 
-  // Dibujar Interfaz Principal
   dibujarCajaBase(0, "T. AMBIENTE");
   dibujarCajaBase(1, "T. OBJETO");
   dibujarBotonTest(false);
@@ -88,8 +104,7 @@ void loop()
   {
     int btnX, btnY;
     calcularPosicion(2, btnX, btnY);
-    if (t_x >= btnX && t_x <= (btnX + ANCHO_CAJA) &&
-        t_y >= btnY && t_y <= (btnY + ALTO_CAJA))
+    if (t_x >= btnX && t_x <= (btnX + ANCHO_CAJA) && t_y >= btnY && t_y <= (btnY + ALTO_CAJA))
     {
       if (!botonPresionado)
       {
@@ -107,17 +122,30 @@ void loop()
     }
   }
 
-  // --- B. REPORTE (500ms) ---
+  // --- B. REPORTE (500ms) Y LÓGICA DE SECUENCIADOR ---
   static unsigned long ultimaLectura = 0;
+  static int pasoSecuencia = 0; // Variable para controlar cuál LED se prende
+
   if (millis() - ultimaLectura > 500)
   {
+    // Lógica Secuencial:
+    // En lógica sinking (VCC -> LED -> Pin), el 0 enciende y el 1 apaga.
+    if (pasoSecuencia == 0)
+      estadoPCF = 0b11111110; // P0=LOW (ON), P1=HIGH (OFF), P2=HIGH (OFF)
+    else if (pasoSecuencia == 1)
+      estadoPCF = 0b11111101; // P0=HIGH, P1=LOW (ON), P2=HIGH
+    else if (pasoSecuencia == 2)
+      estadoPCF = 0b11111011; // P0=HIGH, P1=HIGH, P2=LOW (ON)
+
+    escribirPCF(estadoPCF);
+    pasoSecuencia = (pasoSecuencia + 1) % 3; // Reinicia a 0 después de llegar a 2
+
     float tempAmb = mlx.readAmbientTempC();
     float tempObj = mlx.readObjectTempC();
     DateTime now = rtc.now();
 
-    char strFecha[12];
+    char strFecha[12], strHora[10];
     sprintf(strFecha, "%02d-%02d-%02d", now.day(), now.month(), now.year() % 100);
-    char strHora[10];
     sprintf(strHora, "%02d:%02d", now.hour(), now.minute());
 
     actualizarValor(0, tempAmb, "C");
@@ -126,94 +154,80 @@ void loop()
     actualizarTexto(4, strHora);
     actualizarTexto(5, "ACTIVO");
 
+    // --- SALIDA CONSOLA SEGÚN FORMATO SOLICITADO ---
     Serial.print("T ambiente: ");
     Serial.print(tempAmb, 2);
     Serial.print(" || T objeto: ");
     Serial.print(tempObj, 2);
     Serial.print(" || Boton: ");
-    if (botonPresionado)
-      Serial.print("Presionado");
-    else
-      Serial.print("No tocado");
+    Serial.print(botonPresionado ? "Presionado" : "No tocado");
     Serial.print(" || Fecha: ");
     Serial.print(strFecha);
     Serial.print(" || Hora: ");
-    Serial.println(strHora);
+    Serial.print(strHora);
+
+    // Mostramos el nivel lógico del pin (HIGH/LOW)
+    Serial.print(" || P0: ");
+    Serial.print((estadoPCF & 0x01) ? "HIGH" : "LOW");
+    Serial.print(" || P1: ");
+    Serial.print((estadoPCF & 0x02) ? "HIGH" : "LOW");
+    Serial.print(" || P2: ");
+    Serial.println((estadoPCF & 0x04) ? "HIGH" : "LOW");
 
     ultimaLectura = millis();
   }
 }
 
-// --- FUNCIONES ---
+void escribirPCF(uint8_t valor)
+{
+  Wire.beginTransmission(PCF8574_ADDR);
+  Wire.write(valor);
+  Wire.endTransmission();
+}
 
+// --- FUNCIONES DE SOPORTE (ESQUEMA TFT) ---
 void esperarConfiguracionInicial()
 {
-  // Limpiamos buffer serial por si hay basura
   while (Serial.available())
     Serial.read();
-
-  Serial.println("\n\n========================================");
+  Serial.println("========================================");
   Serial.println("   PAUSA DE INICIO - AJUSTE DE RELOJ");
   Serial.println("========================================");
-
-  // Mostramos la hora actual
   DateTime now = rtc.now();
-  Serial.print(">> Hora actual en memoria: ");
+  Serial.print(">> Hora actual: ");
   Serial.print(now.year());
   Serial.print("/");
   Serial.print(now.month());
   Serial.print("/");
-  Serial.print(now.day());
-  Serial.print(" ");
-  Serial.print(now.hour());
-  Serial.print(":");
-  Serial.print(now.minute());
-  Serial.print(":");
-  Serial.println(now.second());
+  Serial.println(now.day());
   Serial.println("----------------------------------------");
-  Serial.println("OPCION A: Escribe 'SET AAAA,MM,DD,hh,mm,ss' para cambiarla.");
-  Serial.println("OPCION B: Escribe 'OK' para confirmar y arrancar.");
+  Serial.println("Escribe 'SET AAAA,MM,DD,hh,mm,ss' o 'OK'");
   Serial.println("========================================\n");
 
   bool salir = false;
-
   while (!salir)
   {
     if (Serial.available() > 0)
     {
       String input = Serial.readStringUntil('\n');
-      input.trim();        // Quitar espacios
-      input.toUpperCase(); // Convertir a mayusculas
-
+      input.trim();
+      input.toUpperCase();
       if (input == "OK")
       {
-        Serial.println(">> Iniciando sistema...");
+        Serial.println(">> Iniciando...");
         salir = true;
       }
       else if (input.startsWith("SET"))
       {
         int y, m, d, h, min, s;
-        // Escanear los datos
-        int args = sscanf(input.c_str(), "SET %d,%d,%d,%d,%d,%d", &y, &m, &d, &h, &min, &s);
-
-        if (args == 6)
+        if (sscanf(input.c_str(), "SET %d,%d,%d,%d,%d,%d", &y, &m, &d, &h, &min, &s) == 6)
         {
           rtc.adjust(DateTime(y, m, d, h, min, s));
           Serial.println(">> [EXITO] Hora actualizada.");
-          Serial.println(">> Escribe 'OK' para iniciar.");
         }
-        else
-        {
-          Serial.println(">> [ERROR] Formato incorrecto.");
-          Serial.println(">> Usa: SET 2025,12,30,14,00,00");
-        }
-      }
-      else
-      {
-        Serial.println(">> Comando no reconocido. Escribe SET... o OK");
       }
     }
-    yield(); // Importante para que el ESP no se reinicie por Watchdog
+    yield();
   }
 }
 
@@ -223,7 +237,6 @@ void dibujarBotonTest(bool presionado)
   calcularPosicion(2, x, y);
   uint16_t colorFondo = presionado ? C_VALOR : C_CAJA;
   uint16_t colorTexto = presionado ? C_BOTON_TXT : C_VALOR;
-
   tft.fillRoundRect(x, y, ANCHO_CAJA, ALTO_CAJA, 8, colorFondo);
   tft.drawRoundRect(x, y, ANCHO_CAJA, ALTO_CAJA, 8, C_BORDE);
   tft.setTextColor(colorTexto, colorFondo);
